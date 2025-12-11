@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>ElevenLabs 測試</title>
+    <style>
+        body { font-family: sans-serif; max-width: 800px; margin: 0 auto; padding: 20px; }
+        .section { border: 1px solid #ccc; padding: 20px; margin-bottom: 20px; border-radius: 8px; }
+        h2 { margin-top: 0; }
+        textarea { width: 100%; height: 100px; margin-bottom: 10px; }
+        button { padding: 10px 20px; cursor: pointer; }
+        #recordBtn.recording { background-color: #28a745; color: white; }
+        .result-area { margin-top: 15px; padding: 10px; background: #f0f0f0; border-radius: 4px; min-height: 40px; }
+        .interim { color: #888; }
+    </style>
+</head>
+<body>
+
+    <h1>ElevenLabs 語音測試</h1>
+
+    <!-- Text to Speech -->
+    <div class="section">
+        <h2>文字轉語音 (Text to Speech - WebSocket)</h2>
+        <p>此功能已支援 WebSocket 串流播放。</p>
+        <div style="margin-bottom: 10px;">
+            <label for="voiceSelect">選擇語音：</label>
+            <select id="voiceSelect">
+                <option value="CwhRBWXzGAHq8TQ4Fs17">Roger</option>
+                <option value="EXAVITQu4vr4xnSDxMaL">Sarah</option>
+                <option value="FGY2WhTYpPnrIDTdsKH5">Laura</option>
+                <option value="IKne3meq5aSn9XLyUdCD">Charlie</option>
+                <option value="JBFqnCBsd6RMkjVDRZzb">George</option>
+                <option value="N2lVS1w4EtoT3dr4eOWO">Callum</option>
+                <option value="SAz9YHcvj6GT2YYXdXww">River</option>
+                <option value="SOYHLrjzK2X1ezoPC6cr">Harry</option>
+                <option value="TX3LPaxmHKxFdv7VOQHJ">Liam</option>
+                <option value="Xb7hH8MSUJpSbSDYk0k2">Alice</option>
+            </select>
+        </div>
+        <textarea id="ttsInput" placeholder="輸入文字..."></textarea>
+        <button onclick="convertTextToSpeech()">轉換並播放</button>
+        <div id="ttsStatus"></div>
+        <audio id="audioPlayer" controls style="display:none; margin-top:10px; width:100%"></audio>
+    </div>
+
+    <!-- Speech to Text -->
+    <div class="section">
+        <h2>語音轉文字 (Speech to Text - ElevenLabs Realtime)</h2>
+        <p>使用 ElevenLabs Realtime WebSocket API 進行即時片段回傳。</p>
+        <button id="recordBtn" onclick="toggleRecording()">開啟麥克風 (Start Listening)</button>
+        <div id="sttStatus"></div>
+        <div class="result-area" id="sttOutput">
+            <span id="finalSpan"></span>
+            <span id="interimSpan" class="interim"></span>
+        </div>
+    </div>
+
+    <script>
+        // TTS Logic (WebSocket Implementation)
+        async function convertTextToSpeech() {
+            const text = document.getElementById('ttsInput').value;
+            const voiceId = document.getElementById('voiceSelect').value;
+            const statusDiv = document.getElementById('ttsStatus');
+            const audioPlayer = document.getElementById('audioPlayer');
+
+            if (!text) return alert('請輸入文字');
+
+            statusDiv.innerText = '連接中...';
+            
+            // Connect to WebSocket with voice_id parameter
+            const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+            const wsUrl = `${protocol}//${window.location.host}/ws/tts?voice_id=${voiceId}`;
+            const socket = new WebSocket(wsUrl);
+
+            // Initialize MediaSource
+            const mediaSource = new MediaSource();
+            audioPlayer.src = URL.createObjectURL(mediaSource);
+            audioPlayer.style.display = 'block';
+            
+            let sourceBuffer;
+            let queue = [];
+            let isSourceOpen = false;
+
+            mediaSource.addEventListener('sourceopen', () => {
+                sourceBuffer = mediaSource.addSourceBuffer('audio/mpeg');
+                isSourceOpen = true;
+                
+                sourceBuffer.addEventListener('updateend', () => {
+                    if (queue.length > 0 && !sourceBuffer.updating) {
+                        sourceBuffer.appendBuffer(queue.shift());
+                    }
+                });
+            });
+
+            socket.onopen = () => {
+                statusDiv.innerText = '已連接，發送文字...';
+                
+                // 1. Send "space" to initialize connection (required by ElevenLabs protocol)
+                const initMsg = {
+                    "text": " ",
+                    "voice_settings": {
+                        "stability": 0.5,
+                        "similarity_boost": 0.8
+                    },
+                    "xi_api_key": null // Handled by backend headers
+                };
+                socket.send(JSON.stringify(initMsg));
+
+                // 2. Send actual text
+                const textMsg = {
+                    "text": text,
+                    "try_trigger_generation": true
+                };
+                socket.send(JSON.stringify(textMsg));
+
+                // 3. Send EOS (End of Stream)
+                const eosMsg = {
+                    "text": ""
+                };
+                socket.send(JSON.stringify(eosMsg));
+            };
+
+            socket.onmessage = async (event) => {
+                const data = JSON.parse(event.data);
+                
+                if (data.audio) {
+                    // Base64 to ArrayBuffer
+                    const binaryString = window.atob(data.audio);
+                    const bytes = new Uint8Array(binaryString.length);
+                    for (let i = 0; i < binaryString.length; i++) {
+                        bytes[i] = binaryString.charCodeAt(i);
+                    }
+                    const buffer = bytes.buffer;
+
+                    if (sourceBuffer && !sourceBuffer.updating && queue.length === 0) {
+                        sourceBuffer.appendBuffer(buffer);
+                    } else {
+                        queue.push(buffer);
+                    }
+                    
+                    // Start playing if not already
+                    if (audioPlayer.paused) {
+                        audioPlayer.play().catch(e => console.log('Autoplay prevented:', e));
+                    }
+                }
+                
+                if (data.isFinal) {
+                    statusDiv.innerText = '播放完成 (Stream End)';
+                    socket.close();
+                }
+            };
+
+            socket.onerror = (error) => {
+                console.error("TTS WebSocket Error:", error);
+                statusDiv.innerText = 'WebSocket 錯誤';
+            };
+
+            socket.onclose = () => {
+                console.log("TTS WebSocket Closed");
+                if (mediaSource.readyState === 'open') {
+                    mediaSource.endOfStream();
+                }
+            };
+        }
+
+        // STT Logic (WebSocket + AudioWorklet/ScriptProcessor)
+        let audioContext;
+        let processor;
+        let input;
+        let websocket;
+        let isRecording = false;
+
+        async function toggleRecording() {
+            const btn = document.getElementById('recordBtn');
+            const statusDiv = document.getElementById('sttStatus');
+
+            if (!isRecording) {
+                // Start Recording
+                try {
+                    // Connect WebSocket
+                    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+                    const wsUrl = `${protocol}//${window.location.host}/ws/stt`;
+                    websocket = new WebSocket(wsUrl);
+
+                    websocket.onopen = () => {
+                        console.log("WebSocket Connected");
+                        statusDiv.innerText = '麥克風已開啟，正在聆聽...';
+                        startAudioCapture();
+                    };
+
+                    websocket.onmessage = (event) => {
+                        const data = JSON.parse(event.data);
+                        // console.log("WS Msg:", data);
+                        
+                        // Handle ElevenLabs message types
+                        if (data.message_type === 'partial_transcript') {
+                            document.getElementById('interimSpan').innerText = data.text + " ";
+                        } else if (data.message_type === 'committed_transcript') {
+                            document.getElementById('finalSpan').innerText += data.text + " ";
+                            document.getElementById('interimSpan').innerText = "";
+                        } else if (data.message_type === 'error') {
+                            console.error("ElevenLabs Error:", data.error);
+                            statusDiv.innerText = '錯誤: ' + data.error;
+                        }
+                    };
+
+                    websocket.onerror = (e) => {
+                        console.error("WebSocket Error:", e);
+                        statusDiv.innerText = 'WebSocket 錯誤 (請檢查後端日誌)';
+                    };
+
+                    websocket.onclose = () => {
+                        console.log("WebSocket Closed");
+                        stopAudioCapture();
+                        // Reset UI if closed unexpectedly
+                        if (isRecording) {
+                             isRecording = false;
+                             btn.innerText = '開啟麥克風 (Start Listening)';
+                             btn.classList.remove('recording');
+                             statusDiv.innerText = '連線已中斷';
+                        }
+                    };
+
+                    isRecording = true;
+                    btn.innerText = '關閉麥克風 (Stop Listening)';
+                    btn.classList.add('recording');
+
+                } catch (err) {
+                    console.error(err);
+                    alert("無法啟動麥克風或連接伺服器");
+                }
+            } else {
+                // Stop Recording
+                if (websocket) {
+                    websocket.close();
+                }
+                stopAudioCapture();
+                isRecording = false;
+                btn.innerText = '開啟麥克風 (Start Listening)';
+                btn.classList.remove('recording');
+                statusDiv.innerText = '麥克風已關閉';
+            }
+        }
+
+        async function startAudioCapture() {
+            const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            
+            // ElevenLabs expects PCM 16kHz usually, let's try 16000
+            audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+            input = audioContext.createMediaStreamSource(stream);
+            
+            // Buffer size 2048 (~0.128s) for lower latency
+            processor = audioContext.createScriptProcessor(2048, 1, 1);
+
+            input.connect(processor);
+            processor.connect(audioContext.destination);
+
+            processor.onaudioprocess = (e) => {
+                if (websocket && websocket.readyState === WebSocket.OPEN) {
+                    const inputData = e.inputBuffer.getChannelData(0);
+                    
+                    // Convert Float32 to Int16 PCM
+                    const buffer = new ArrayBuffer(inputData.length * 2);
+                    const outputView = new DataView(buffer);
+                    for (let i = 0; i < inputData.length; i++) {
+                        let s = Math.max(-1, Math.min(1, inputData[i]));
+                        // Convert to 16-bit PCM
+                        s = s < 0 ? s * 0x8000 : s * 0x7FFF;
+                        outputView.setInt16(i * 2, s, true); // Little endian
+                    }
+                    
+                    // Base64 encode
+                    const base64Audio = arrayBufferToBase64(buffer);
+
+                    // Send to WebSocket
+                    const msg = {
+                        "message_type": "input_audio_chunk",
+                        "audio_base_64": base64Audio,
+                        "commit": false, 
+                        "sample_rate": 16000
+                    };
+                    
+                    websocket.send(JSON.stringify(msg));
+                }
+            };
+        }
+
+        function stopAudioCapture() {
+            if (processor) {
+                processor.disconnect();
+                processor = null;
+            }
+            if (input) {
+                input.disconnect();
+                input = null;
+            }
+            if (audioContext) {
+                audioContext.close();
+                audioContext = null;
+            }
+        }
+
+        function arrayBufferToBase64(buffer) {
+            let binary = '';
+            const bytes = new Uint8Array(buffer);
+            const len = bytes.byteLength;
+            for (let i = 0; i < len; i++) {
+                binary += String.fromCharCode(bytes[i]);
+            }
+            return window.btoa(binary);
+        }
+    </script>
+</body>
+</html>
